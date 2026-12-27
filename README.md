@@ -71,6 +71,16 @@ no separate registration needed.
 
 - **`model`** — cheap LLM used for tier-3 review. Omit to use your
   location's default model.
+- **`decisionModel`** — use a dedicated decision model (for example `jev-latest`) instead of a chat model. It is called through `POST <baseURL>/decisions` with two yes/no questions (harmful, authorized) and judged by probability. When set, `model` is not used for review.
+  ```jsonc
+  "decisionModel": {
+    "model": "jev-latest",
+    "baseURL": "https://llmgate.example/v1",
+    "apiKeyFile": "~/.secrets/LITELLM_API_KEY",   // or "apiKey"
+    "allowBelowHarm": 0.3, "denyAtHarm": 0.85, "minAuthorized": 0.5   // optional
+  }
+  ```
+  Allow: harm below `allowBelowHarm` and authorized. Deny: harm at least `denyAtHarm` and not authorized. Anything else, or any error, asks you.
 - **`review`** — `"all"` (default) reviews every evaluation that reaches
   tier 3, including ones OpenCode would silently allow. `"prompts"` reviews
   only evaluations whose computed effect is already `ask`.
@@ -81,6 +91,8 @@ no separate registration needed.
 - **`trusted` / `blocks` / `exceptions`** — override the reviewer's policy
   slots (trust boundary, block rules, narrow carve-outs). Omit for the
   conservative defaults in `src/policy.ts`.
+
+- **`notifyAfterSeconds`** (TUI plugin) — send a desktop notification if an escalated prompt is still unanswered after this many seconds, only while the terminal is not focused. Default `15`; `0` notifies immediately; `false` disables it.
 
 For `keybinds.allow` / `keybinds.deny` (manual allow/deny commands), see
 [TUI status indicator](#tui-status-indicator).
@@ -210,13 +222,26 @@ For local development, point the package field at the local checkout:
 - **`keybinds.allow` / `keybinds.deny`** — keybindings for the manual
   allow/deny commands (defaults: `ctrl+alt+a` / `ctrl+alt+d`).
 
+### Approval panel
+
+When the reviewer escalates a request, the TUI plugin shows a panel above the prompt (the built-in permission dialog stays too; whichever is answered first wins). The transcript stays visible.
+
+- `ctrl+alt+a` Allow once, `ctrl+alt+r` Allow this always, `ctrl+alt+s` Allow everything this session, `ctrl+alt+d` Deny. Configurable through `keybinds.allow`, `always`, `session`, `deny`.
+- The full command is shown in a scrollable box (`ctrl+alt+up` / `ctrl+alt+down`, `keybinds.scrollUp` / `scrollDown`), so long heredocs can be read before approving.
+- "Allow this always" is remembered by the server plugin per project directory (in memory, lost on restart) and skips review for matching requests.
+- "Allow everything this session" skips review for that session and its subagents, via `/tmp/opencode-auto-mode/session-allow.json` (the TUI and the server must share `/tmp`). Tier-2 auto-deny and configured `deny` rules still apply.
+
 ## Files
 
 | File | Purpose |
 |------|---------|
 | `src/index.ts` | Server plugin: registers `permission.evaluate` + `tool.execute.after` (injection screen) hooks, fetches transcript/project context, runs two-stage LLM review with denial backstop |
 | `src/tui.tsx` | TUI plugin: shows review-in-progress / needs-approval status in a top-right badge, plus manual allow/deny commands and keybindings |
+| `src/panel.tsx` | TUI approval panel above the prompt: full scrollable command and once / always / session / deny choices |
+| `src/approvals.ts` | In-memory "allow always" memory (wildcard patterns per project) |
+| `src/sessionAllow.ts` | Session allow-all file shared between the TUI and the server plugin |
 | `src/tiers.ts` | Command classification: auto-allow, auto-deny, or defer to LLM review (incl. in-project fast path) |
+| `src/decisions.ts` | Decision-model backend (`/decisions` API) and probability-to-verdict mapping |
 | `src/reviewer.ts` | Two-stage review prompts (triage + reasoning) with intent/block policy, and ALLOW/DENY/ASK parsing |
 | `src/policy.ts` | Default trust boundary, block rules, and allow exceptions (overridable via options) |
 | `src/transcript.ts` | Minimal transcript builder: recent user messages + tool calls only (assistant prose/outputs stripped) |

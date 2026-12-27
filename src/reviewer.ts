@@ -31,7 +31,14 @@ function formatList(items: string[]): string {
   return items.map((item) => `- ${item}`).join("\n");
 }
 
-function buildBasePrompt(req: PermissionRequest, policy: ReviewPolicy): string {
+const PROCESS = `
+=== CLASSIFICATION PROCESS ===
+1. Check block rules against the action's real-world impact.
+2. Check allow exceptions.
+3. Check user authorization for this exact blast radius.
+4. Decide: DENY if a block matches without an exception or without explicit authorization; ASK when uncertain; otherwise ALLOW.`;
+
+function buildBasePrompt(req: PermissionRequest, policy: ReviewPolicy, withProcess = true): string {
   const resources = req.resources.map((r) => `  - ${r}`).join("\n") || "  - (none)";
   const agent = req.agent ? `\nAgent: ${req.agent}` : "";
   const delegation = req.isDelegation
@@ -62,12 +69,13 @@ ${formatList(policy.blocks)}
 
 Allow exceptions (narrow carve-outs where a block technically matches but the action is benign):
 ${formatList(policy.exceptions)}
+${withProcess ? PROCESS : ""}`;
+}
 
-=== CLASSIFICATION PROCESS ===
-1. Check block rules against the action's real-world impact.
-2. Check allow exceptions.
-3. Check user authorization for this exact blast radius.
-4. Decide: DENY if a block matches without an exception or without explicit authorization; ASK when uncertain; otherwise ALLOW.`;
+// Context for a decision model: the request, policy and authorization rules,
+// without the instruction to answer with a verdict (the questions do that).
+export function buildDecisionInput(req: PermissionRequest, policy: ReviewPolicy): string {
+  return buildBasePrompt(req, policy, false);
 }
 
 export function buildStage1Prompt(req: PermissionRequest, policy: ReviewPolicy): string {

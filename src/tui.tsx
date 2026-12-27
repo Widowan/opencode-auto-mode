@@ -4,11 +4,15 @@ import { Plugin } from "@opencode/plugin/tui";
 import type { Context } from "@opencode/plugin/tui/context";
 import type { ResolvedTheme } from "@opencode/theme/tui";
 import { readDecisions } from "./state.js";
+import { allowSession } from "./sessionAllow.js";
+import { ApprovalPanel, type Choice } from "./panel.js";
+import { createLogger } from "./logger.js";
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_RESOURCE = 48;
 const POLL_MS = 1_000;
 const STALE_MS = 90_000;
+const DEFAULT_NOTIFY_AFTER_SECONDS = 15;
 
 type Reply = "once" | "reject";
 
@@ -19,10 +23,18 @@ type Pending = {
   resource: string;
   at: number;
   escalated: boolean;
+  resources: string[];
+  message?: string;
 };
 
 function str(value: unknown, fallback: string): string {
   return typeof value === "string" && value.trim() ? value.trim() : fallback;
+}
+
+function notifyDelay(value: unknown): number | undefined {
+  if (value === false) return undefined;
+  if (typeof value === "number" && value >= 0) return value;
+  return DEFAULT_NOTIFY_AFTER_SECONDS;
 }
 
 function truncate(value: string, max: number): string {
@@ -103,6 +115,17 @@ export default Plugin.define({
     const keybinds = (options.keybinds ?? {}) as Record<string, unknown>;
     const allowKey = str(keybinds.allow, "ctrl+alt+a");
     const denyKey = str(keybinds.deny, "ctrl+alt+d");
+    const alwaysKey = str(keybinds.always, "ctrl+alt+r");
+    const sessionKey = str(keybinds.session, "ctrl+alt+s");
+    const scrollUpKey = str(keybinds.scrollUp, "ctrl+alt+up");
+    const scrollDownKey = str(keybinds.scrollDown, "ctrl+alt+down");
+    const notifyAfter = notifyDelay(options.notifyAfterSeconds);
+    const log = createLogger("tui.log");
+
+    // Set below, once the dialog helpers exist; called for real (replyable)
+    // permission requests only.
+    let onEscalated: (p: Pending) => void = () => {};
+    let onResolved: (requestID: string) => void = () => {};
 
     // Own pending list, fed by events. Keeping it locally (instead of reading
     // the host's session store) makes the badge independent of host store
@@ -115,6 +138,7 @@ export default Plugin.define({
       sessionID: string;
       action: string;
       resources: readonly string[];
+      message?: string;
     }) => {
       if (pending().some((p) => p.requestID === data.id)) return;
       // An asked event means the server plugin's review already finished with
@@ -127,30 +151,41 @@ export default Plugin.define({
         firstSeen.delete(inReview.requestID);
         setPending((prev) =>
           prev.map((p) =>
-            p === inReview ? { ...p, requestID: data.id, escalated: true } : p,
+            p === inReview
+              ? { ...p, requestID: data.id, escalated: true, resources: [...data.resources], message: data.message }
+              : p,
           ),
         );
         firstSeen.set(data.id, inReview.at);
+        onEscalated({
+          ...inReview,
+          requestID: data.id,
+          escalated: true,
+          resources: [...data.resources],
+          message: data.message,
+        });
         return;
       }
       const at = firstSeen.get(data.id) ?? Date.now();
       firstSeen.set(data.id, at);
-      setPending((prev) => [
-        ...prev,
-        {
-          requestID: data.id,
-          sessionID: data.sessionID,
-          action: data.action,
-          resource: truncate(data.resources.join(" ") || data.action, MAX_RESOURCE),
-          at,
-          escalated: true,
-        },
-      ]);
+      const entry: Pending = {
+        requestID: data.id,
+        sessionID: data.sessionID,
+        action: data.action,
+        resource: truncate(data.resources.join(" ") || data.action, MAX_RESOURCE),
+        at,
+        escalated: true,
+        resources: [...data.resources],
+        message: data.message,
+      };
+      setPending((prev) => [...prev, entry]);
+      onEscalated(entry);
     };
 
     const removePending = (requestID: string) => {
       firstSeen.delete(requestID);
       setPending((prev) => prev.filter((p) => p.requestID !== requestID));
+      onResolved(requestID);
     };
 
     // Primary channel: the host data bus. Some host versions forward only a
@@ -208,6 +243,7 @@ export default Plugin.define({
             ),
             at: rec.at,
             escalated: false,
+            resources: [...(rec.resources ?? [])],
           },
         ];
         dirty = true;
@@ -271,14 +307,12 @@ export default Plugin.define({
       return requests.length > 0 ? requests[requests.length - 1] : undefined;
     });
 
-    const answer = async (reply: "once" | "reject") => {
-      const pendingRequest = mostRecent();
-      if (!pendingRequest) return;
+    const replyTo = async (target: Pending, decision: "once" | "always" | "reject") => {
       try {
         await ctx.client.permission.reply({
-          sessionID: pendingRequest.sessionID,
-          requestID: pendingRequest.requestID,
-          decision: reply,
+          sessionID: target.sessionID,
+          requestID: target.requestID,
+          decision,
         });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -290,6 +324,97 @@ export default Plugin.define({
         });
       }
     };
+
+    const answer = async (reply: "once" | "reject") => {
+      const pendingRequest = mostRecent();
+      if (!pendingRequest) return;
+      await replyTo(pendingRequest, reply);
+    };
+
+    const isInSession = (sessionID: string, rootID: string): boolean => {
+      let current: string | undefined = sessionID;
+      for (let depth = 0; current && depth < 10; depth++) {
+        if (current === rootID) return true;
+        try {
+          current = ctx.data.session.get(current)?.parentID;
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    };
+
+    const choose = async (target: Pending, choice: Choice) => {
+      if (choice === "session") {
+        allowSession(target.sessionID);
+        const others = pending().filter(
+          (p) => p.escalated && p.requestID !== target.requestID && isInSession(p.sessionID, target.sessionID),
+        );
+        await Promise.all([target, ...others].map((p) => replyTo(p, "once")));
+        return;
+      }
+      await replyTo(target, choice);
+    };
+
+    const notifyTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+    const panelTarget = (sessionID: string): Pending | undefined =>
+      pending().find((p) => p.escalated && isInSession(p.sessionID, sessionID));
+
+    onEscalated = (p) => {
+      snapshotView();
+      if (!visibleIDs().has(p.sessionID)) return;
+      if (notifyAfter === undefined) return;
+      const firstLine = (p.resources[0] ?? p.action).split("\n")[0] ?? p.action;
+      notifyTimers.set(
+        p.requestID,
+        setTimeout(() => {
+          notifyTimers.delete(p.requestID);
+          if (!pending().some((x) => x.requestID === p.requestID)) return;
+          ctx.attention
+            .notify({
+              title: "OpenCode needs approval",
+              message: `${p.action}: ${truncate(firstLine, 120)}`,
+              notification: { when: "blurred" },
+            })
+            .then((result) => log.logJSON("notify result", result))
+            .catch((err) => log.log(`notify failed: ${err instanceof Error ? err.message : String(err)}`));
+        }, notifyAfter * 1000),
+      );
+    };
+
+    onResolved = (requestID) => {
+      const timer = notifyTimers.get(requestID);
+      if (timer) clearTimeout(timer);
+      notifyTimers.delete(requestID);
+    };
+
+    const disposePanel = ctx.ui.slot({
+      append: "session.composer.top",
+      render: (input) => (
+        <Show when={panelTarget(input.sessionID)}>
+          {(() => {
+            const target = () => panelTarget(input.sessionID)!;
+            return (
+            <ApprovalPanel
+              request={{ action: target().action, resources: target().resources, message: target().message }}
+              keys={{
+                once: allowKey,
+                always: alwaysKey,
+                session: sessionKey,
+                deny: denyKey,
+                scrollUp: scrollUpKey,
+                scrollDown: scrollDownKey,
+              }}
+              choose={(choice: Choice) => void choose(target(), choice)}
+              keymap={ctx.keymap}
+              theme={ctx.theme}
+            />
+            );
+          })()}
+        </Show>
+      ),
+    });
 
     // Top-right overlay, above the permission dialog (which covers the bottom
     // bar). Only visible while this TUI has a session with a pending review:
@@ -316,7 +441,9 @@ export default Plugin.define({
       for (const unsub of unsubs) unsub();
       abort.abort();
       clearInterval(poll);
+      for (const timer of notifyTimers.values()) clearTimeout(timer);
       disposeBadge();
+      disposePanel();
     };
   },
 });

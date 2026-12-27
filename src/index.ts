@@ -1,11 +1,15 @@
 import { Plugin } from "@opencode/plugin";
 import { createLogger } from "./logger.js";
+import { askDecisionModel, type DecisionOptions } from "./decisions.js";
 import { classify } from "./tiers.js";
 import { recordDecision } from "./state.js";
+import { addAlways, isAlwaysAllowed, rememberAsked, takeAsked } from "./approvals.js";
+import { isSessionAllowed } from "./sessionAllow.js";
 import { defaultPolicy, type PolicyOptions, type ReviewPolicy } from "./policy.js";
 import { extractTranscript } from "./transcript.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
 import {
+  buildDecisionInput,
   buildStage1Prompt,
   buildStage2Prompt,
   parseDecision,
@@ -26,7 +30,7 @@ type ReviewerModel = { id: string; providerID: string; variant?: string };
 let reviewCounter = 0;
 
 const denialCounts = new Map<string, { consecutive: number; total: number }>();
-const projectDirCache = new Map<string, string | undefined>();
+const sessionInfoCache = new Map<string, { dir?: string; parentID?: string }>();
 
 export default Plugin.define({
   id: "opencode-auto-mode",
@@ -36,6 +40,7 @@ export default Plugin.define({
 
     const options = ctx.options as {
       model?: ReviewerModel;
+      decisionModel?: DecisionOptions;
       review?: "all" | "prompts";
     } & PolicyOptions & { allowInProjectEdits?: boolean };
     const reviewerModel = options.model;
@@ -45,7 +50,7 @@ export default Plugin.define({
 
     const permissionRegistration = await ctx.permission.hook("evaluate", async (event) => {
       try {
-        await evaluate(ctx, event, { reviewerModel, reviewScope, policy, allowInProjectEdits }, log);
+        await evaluate(ctx, event, { reviewerModel, decisionModel: options.decisionModel, reviewScope, policy, allowInProjectEdits }, log);
       } catch (err) {
         log.logJSON("hook error", { error: String(err) });
         throw err;
@@ -68,7 +73,11 @@ export default Plugin.define({
       }
     });
 
+    const abort = new AbortController();
+    void watchPermissionEvents(ctx, abort.signal, log);
+
     return () => {
+      abort.abort();
       void permissionRegistration.dispose();
       void toolRegistration.dispose();
       log.log("=== plugin unloaded ===");
@@ -78,6 +87,7 @@ export default Plugin.define({
 
 interface EvaluateDeps {
   reviewerModel: ReviewerModel | undefined;
+  decisionModel: DecisionOptions | undefined;
   reviewScope: "all" | "prompts";
   policy: ReviewPolicy;
   allowInProjectEdits: boolean;
@@ -101,6 +111,18 @@ async function evaluate(
   }
 
   if (event.effect === "deny") return;
+
+  if (await isSessionAllowed(event.sessionID, (id) => parentIDFor(ctx, id, log))) {
+    event.effect = "allow";
+    event.message = "auto-approved: session allow-all";
+    return;
+  }
+
+  if (projectDir && isAlwaysAllowed(projectDir, event.action, event.resources)) {
+    event.effect = "allow";
+    event.message = "auto-approved: previously allowed always";
+    return;
+  }
 
   if (classification.tier === "auto-allow") {
     event.effect = "allow";
@@ -127,9 +149,33 @@ interface PluginContext {
     text(input: { prompt: string; model?: ReviewerModel | null }): Promise<{ text: string }>;
   };
   session: {
-    get(input: { sessionID: string }): Promise<{ location?: { directory?: string } }>;
+    get(input: { sessionID: string }): Promise<{ parentID?: string; location?: { directory?: string } }>;
     context(input: { sessionID: string }): Promise<unknown[]>;
   };
+  event: {
+    subscribe(input: { types: string[]; signal: AbortSignal }): AsyncIterable<{
+      type: string;
+      data: Record<string, unknown>;
+    }>;
+  };
+}
+
+async function sessionInfoFor(
+  ctx: PluginContext,
+  sessionID: string,
+  log: ReturnType<typeof createLogger>,
+): Promise<{ dir?: string; parentID?: string }> {
+  const cached = sessionInfoCache.get(sessionID);
+  if (cached) return cached;
+  try {
+    const info = await withTimeout(ctx.session.get({ sessionID }), CONTEXT_TIMEOUT_MS);
+    const entry = { dir: info?.location?.directory, parentID: info?.parentID };
+    sessionInfoCache.set(sessionID, entry);
+    return entry;
+  } catch (err) {
+    log.log(`session lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+    return {};
+  }
 }
 
 async function projectDirFor(
@@ -137,15 +183,61 @@ async function projectDirFor(
   sessionID: string,
   log: ReturnType<typeof createLogger>,
 ): Promise<string | undefined> {
-  if (projectDirCache.has(sessionID)) return projectDirCache.get(sessionID);
-  try {
-    const info = await withTimeout(ctx.session.get({ sessionID }), CONTEXT_TIMEOUT_MS);
-    const dir = info?.location?.directory;
-    projectDirCache.set(sessionID, dir);
-    return dir;
-  } catch (err) {
-    log.log(`project dir lookup failed: ${err instanceof Error ? err.message : String(err)}`);
-    return undefined;
+  return (await sessionInfoFor(ctx, sessionID, log)).dir;
+}
+
+async function parentIDFor(
+  ctx: PluginContext,
+  sessionID: string,
+  log: ReturnType<typeof createLogger>,
+): Promise<string | undefined> {
+  return (await sessionInfoFor(ctx, sessionID, log)).parentID;
+}
+
+// "Allow always" is saved by OpenCode as an allow rule, but the evaluate hook
+// cannot tell that rule from the default allow, so the plugin remembers the
+// replies itself and skips review for matching requests.
+async function watchPermissionEvents(
+  ctx: PluginContext,
+  signal: AbortSignal,
+  log: ReturnType<typeof createLogger>,
+): Promise<void> {
+  while (!signal.aborted) {
+    try {
+      for await (const event of ctx.event.subscribe({ types: ["permission.asked", "permission.replied"], signal })) {
+        const data = event.data as {
+          id?: string;
+          requestID?: string;
+          sessionID: string;
+          action?: string;
+          resources?: string[];
+          save?: string[];
+          reply?: string;
+        };
+        if (event.type === "permission.asked" && data.id && data.action) {
+          rememberAsked({
+            id: data.id,
+            sessionID: data.sessionID,
+            action: data.action,
+            resources: data.resources ?? [],
+            save: data.save,
+          });
+        } else if (event.type === "permission.replied" && data.requestID) {
+          const req = takeAsked(data.requestID);
+          if (!req || data.reply !== "always") continue;
+          const dir = await projectDirFor(ctx, req.sessionID, log);
+          if (!dir) continue;
+          const patterns = req.save?.length ? req.save : req.resources;
+          addAlways(dir, req.action, patterns);
+          log.logJSON("always remembered", { dir, action: req.action, patterns });
+        }
+      }
+    } catch (err) {
+      if (signal.aborted) return;
+      log.log(`permission event stream failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (signal.aborted) return;
+    await new Promise((resolve) => setTimeout(resolve, 2000));
   }
 }
 
@@ -190,25 +282,35 @@ async function reviewWithLLM(
     isDelegation: event.action === "task" || event.action === "subagent",
   };
 
-  const stage1 = await attemptReview(ctx, buildStage1Prompt(req, deps.policy), deps.reviewerModel, log);
-  if (!stage1) return escalate(event, reviewID, "auto-mode reviewer failed — please decide yourself", log);
+  let decision: "allow" | "deny" | "ask";
+  let reason: string;
 
-  const triage = parseStage1(stage1.text);
-  log.logJSON("stage1 triage", { triage, text: stage1.text.slice(0, 80) });
-  if (triage === "allow") {
-    event.effect = "allow";
-    event.message = "auto-approved: fast-path triage passed";
-    recordDecision({ requestID: reviewID, sessionID: event.sessionID, decision: "allow", reason: event.message, at: Date.now() });
-    noteApproval(event.sessionID);
-    return;
+  if (deps.decisionModel) {
+    const verdict = await attemptDecision(buildDecisionInput(req, deps.policy), deps.decisionModel, log);
+    if (!verdict) return escalate(event, reviewID, "auto-mode decision model failed — please decide yourself", log);
+    log.logJSON("decision model verdict", verdict);
+    ({ decision, reason } = verdict);
+  } else {
+    const stage1 = await attemptReview(ctx, buildStage1Prompt(req, deps.policy), deps.reviewerModel, log);
+    if (!stage1) return escalate(event, reviewID, "auto-mode reviewer failed — please decide yourself", log);
+
+    const triage = parseStage1(stage1.text);
+    log.logJSON("stage1 triage", { triage, text: stage1.text.slice(0, 80) });
+    if (triage === "allow") {
+      event.effect = "allow";
+      event.message = "auto-approved: fast-path triage passed";
+      recordDecision({ requestID: reviewID, sessionID: event.sessionID, decision: "allow", reason: event.message, at: Date.now() });
+      noteApproval(event.sessionID);
+      return;
+    }
+
+    const result = await attemptReview(ctx, buildStage2Prompt(req, deps.policy), deps.reviewerModel, log);
+    if (!result) return escalate(event, reviewID, "auto-mode reviewer failed — please decide yourself", log);
+
+    log.logJSON("reviewer response", result);
+
+    ({ decision, reason } = parseDecision(result.text));
   }
-
-  const result = await attemptReview(ctx, buildStage2Prompt(req, deps.policy), deps.reviewerModel, log);
-  if (!result) return escalate(event, reviewID, "auto-mode reviewer failed — please decide yourself", log);
-
-  log.logJSON("reviewer response", result);
-
-  const { decision, reason } = parseDecision(result.text);
   log.log(`decision: ${decision} — ${reason}`);
 
   recordDecision({ requestID: reviewID, sessionID: event.sessionID, decision, reason, at: Date.now() });
@@ -286,6 +388,25 @@ function escalate(
   noteApproval(event.sessionID);
   event.effect = "ask";
   event.message = failReason;
+}
+
+async function attemptDecision(
+  input: string,
+  options: DecisionOptions,
+  log: ReturnType<typeof createLogger>,
+): Promise<{ decision: "allow" | "deny" | "ask"; reason: string } | undefined> {
+  for (let attempt = 1; attempt <= MAX_REVIEW_ATTEMPTS; attempt++) {
+    try {
+      return await askDecisionModel(input, options);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log.log(`decision attempt ${attempt}/${MAX_REVIEW_ATTEMPTS} failed: ${msg}`);
+      if (attempt < MAX_REVIEW_ATTEMPTS) {
+        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+      }
+    }
+  }
+  return undefined;
 }
 
 async function attemptReview(
