@@ -158,6 +158,7 @@ export default plugin.defineWindow((ctx) => {
   ctx.AddComposerPill({
     id: "status",
     show: () => {
+      changed.Version()
       const item = state.badgeItem(state.visibleIDs())
       if (!item) return null
       if (item.decision === "ask") return { label: "auto-mode needs your approval", tone: "warning" }

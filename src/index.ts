@@ -86,7 +86,8 @@ export default Plugin.define({
       state: async () => ({ items: await pendingItems(ctx, log) }),
       answer: async (input) => {
         const { requestID, answer } = input as { requestID: string; answer: Answer };
-        writeAnswer(requestID, answer);
+        const rec = readDecisions()[requestID];
+        if (rec?.decision === "ask" && rec.hold) writeAnswer(requestID, answer);
         return {};
       },
       allowSession: async (input) => {

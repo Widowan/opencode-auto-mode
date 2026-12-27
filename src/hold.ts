@@ -8,6 +8,7 @@ const DIR = "/tmp/opencode-auto-mode";
 const ANSWERS_FILE = `${DIR}/answers.json`;
 const HEARTBEAT_PREFIX = "tui-";
 const HEARTBEAT_MAX_AGE_MS = 5_000;
+const GUI_HEARTBEAT_PRUNE_MS = 60_000;
 const POLL_MS = 300;
 const MAX_DEPTH = 10;
 
@@ -63,7 +64,10 @@ function liveSessions(now = Date.now()): Set<string> {
   }
   for (const file of files) {
     const beat = readJSON(path.join(DIR, file)) as { at?: number; sessions?: string[] };
-    if (typeof beat.at !== "number" || now - beat.at > HEARTBEAT_MAX_AGE_MS) continue;
+    const age = typeof beat.at === "number" ? now - beat.at : Infinity;
+    // GUI windows never remove their own beat (it is written by the server), so drop old ones here.
+    if (file.startsWith(`${HEARTBEAT_PREFIX}gui-`) && age > GUI_HEARTBEAT_PRUNE_MS) fs.rmSync(path.join(DIR, file), { force: true });
+    if (age > HEARTBEAT_MAX_AGE_MS) continue;
     for (const id of beat.sessions ?? []) ids.add(id);
   }
   return ids;
