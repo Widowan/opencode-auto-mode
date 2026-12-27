@@ -1,5 +1,12 @@
 # opencode-auto-mode
 
+> **Fork notice:** this is a personal fork of
+> [mellena1/opencode-auto-mode](https://github.com/mellena1/opencode-auto-mode).
+> It adds an approval panel above the prompt, "allow always" memory, an "allow
+> everything this session" option, held prompts (no duplicate built-in
+> dialog), desktop notifications and a decision-model backend. It is not
+> published to npm; use it by pointing the plugin at a local checkout.
+
 An OpenCode v2 server plugin that mimics
 [Claude Code's auto mode](https://www.anthropic.com/engineering/claude-code-auto-mode):
 a cheap LLM reviews each permission request and auto-**approves**,
