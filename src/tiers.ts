@@ -53,26 +53,46 @@ function hasShellMetacharacters(command: string): boolean {
 }
 
 // Resolves symlinks (e.g. /home -> /var/home). A path that does not exist yet
-// is resolved through its nearest existing parent.
-function realPath(target: string): string {
+// is resolved through its nearest existing parent; a dangling symlink is
+// followed to its target. Returns undefined when the path can't be resolved.
+function realPath(target: string): string | undefined {
   let existing = target;
-  const rest: string[] = [];
-  while (true) {
+  let rest: string[] = [];
+  for (let hops = 0; hops < 40; hops++) {
     try {
       return path.join(fs.realpathSync(existing), ...rest);
-    } catch {
-      const parent = path.dirname(existing);
-      if (parent === existing) return target;
-      rest.unshift(path.basename(existing));
-      existing = parent;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
     }
+    try {
+      if (fs.lstatSync(existing).isSymbolicLink()) {
+        existing = path.resolve(path.dirname(existing), fs.readlinkSync(existing));
+        continue;
+      }
+    } catch {
+      // does not exist at all: resolve through the parent
+    }
+    const parent = path.dirname(existing);
+    if (parent === existing) return target;
+    rest = [path.basename(existing), ...rest];
+    existing = parent;
   }
+  return undefined;
 }
 
 export function isInProject(target: string, projectDir: string): boolean {
   const resolved = realPath(path.resolve(projectDir, target));
   const root = realPath(path.resolve(projectDir));
+  if (resolved === undefined || root === undefined) return false;
   return resolved === root || resolved.startsWith(`${root}${path.sep}`);
+}
+
+// "/a/b/*" or "/a/b/**" -> "/a/b". Anything else with a wildcard, or a
+// relative path, can't be checked and returns undefined.
+function directoryOf(pattern: string): string | undefined {
+  if (!path.isAbsolute(pattern)) return undefined;
+  const dir = pattern.replace(/\/\*+$/, "") || "/";
+  return /[*?]/.test(dir) ? undefined : dir;
 }
 
 function fileTargets(resources: readonly string[]): string[] {
@@ -132,8 +152,8 @@ export function classify(
 
   if (action === "external_directory" && options?.projectDir) {
     // Resources are directory patterns such as "/home/me/repo/*".
-    const dirs = fileTargets(resources).map((resource) => resource.replace(/\/?\*$/, "") || "/");
-    if (dirs.length > 0 && dirs.every((dir) => isInProject(dir, options.projectDir as string))) {
+    const dirs = fileTargets(resources).map(directoryOf);
+    if (dirs.length > 0 && dirs.every((dir) => dir !== undefined && isInProject(dir, options.projectDir as string))) {
       return { tier: "auto-allow", reason: "directory resolves inside the project" };
     }
   }

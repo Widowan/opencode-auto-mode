@@ -92,4 +92,17 @@ describe("symlinked project paths", () => {
     assert.equal(classify("external_directory", ["/etc/*"], { projectDir: repo }).tier, "review");
     assert.equal(classify("external_directory", [path.join(link, "repo", "*")]).tier, "review");
   });
+
+  it("reviews relative or non-directory wildcard patterns", () => {
+    for (const pattern of ["**", "*/*", "src/*", `${repo}*`, `${repo}/a*/*`]) {
+      assert.equal(classify("external_directory", [pattern], { projectDir: repo }).tier, "review", pattern);
+    }
+  });
+
+  it("follows a dangling symlink inside the project to its target", () => {
+    const dangling = path.join(repo, "dangling");
+    fs.symlinkSync(path.join(base, "outside", "new.txt"), dangling);
+    assert.equal(isInProject(dangling, repo), false);
+    assert.equal(classify("write", [dangling], { projectDir: repo }).tier, "review");
+  });
 });
