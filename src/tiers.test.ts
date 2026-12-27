@@ -1,5 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { classify, isInProject } from "./tiers.js";
 
 describe("classify", () => {
@@ -68,5 +71,25 @@ describe("isInProject", () => {
     assert.equal(isInProject("../etc/passwd", "/repo"), false);
     assert.equal(isInProject("/repo-other/a.ts", "/repo"), false);
     assert.equal(isInProject("/etc/passwd", "/repo"), false);
+  });
+});
+
+describe("symlinked project paths", () => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-tiers-")));
+  const repo = path.join(base, "real", "repo");
+  const link = path.join(base, "link");
+  fs.mkdirSync(repo, { recursive: true });
+  fs.symlinkSync(path.join(base, "real"), link);
+
+  it("treats a path through a symlink as inside the project", () => {
+    assert.equal(isInProject(path.join(link, "repo", "src", "new.ts"), repo), true);
+    assert.equal(isInProject(path.join(link, "other.ts"), repo), false);
+  });
+
+  it("auto-allows external_directory requests that resolve inside the project", () => {
+    assert.equal(classify("external_directory", [path.join(link, "repo", "*")], { projectDir: repo }).tier, "auto-allow");
+    assert.equal(classify("external_directory", [path.join(link, "*")], { projectDir: repo }).tier, "review");
+    assert.equal(classify("external_directory", ["/etc/*"], { projectDir: repo }).tier, "review");
+    assert.equal(classify("external_directory", [path.join(link, "repo", "*")]).tier, "review");
   });
 });

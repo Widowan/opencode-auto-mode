@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import * as path from "node:path";
 
 export type Tier = "auto-allow" | "auto-deny" | "review" | "unknown";
@@ -51,9 +52,26 @@ function hasShellMetacharacters(command: string): boolean {
   return false;
 }
 
+// Resolves symlinks (e.g. /home -> /var/home). A path that does not exist yet
+// is resolved through its nearest existing parent.
+function realPath(target: string): string {
+  let existing = target;
+  const rest: string[] = [];
+  while (true) {
+    try {
+      return path.join(fs.realpathSync(existing), ...rest);
+    } catch {
+      const parent = path.dirname(existing);
+      if (parent === existing) return target;
+      rest.unshift(path.basename(existing));
+      existing = parent;
+    }
+  }
+}
+
 export function isInProject(target: string, projectDir: string): boolean {
-  const resolved = path.resolve(projectDir, target);
-  const root = path.resolve(projectDir);
+  const resolved = realPath(path.resolve(projectDir, target));
+  const root = realPath(path.resolve(projectDir));
   return resolved === root || resolved.startsWith(`${root}${path.sep}`);
 }
 
@@ -110,6 +128,14 @@ export function classify(
 
   if (action === "edit" || action === "write") {
     return { tier: "review", reason: "file modification" };
+  }
+
+  if (action === "external_directory" && options?.projectDir) {
+    // Resources are directory patterns such as "/home/me/repo/*".
+    const dirs = fileTargets(resources).map((resource) => resource.replace(/\/?\*$/, "") || "/");
+    if (dirs.length > 0 && dirs.every((dir) => isInProject(dir, options.projectDir as string))) {
+      return { tier: "auto-allow", reason: "directory resolves inside the project" };
+    }
   }
 
   if (action === "webfetch") {
