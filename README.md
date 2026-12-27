@@ -1,7 +1,8 @@
 # opencode-auto-mode
 
-> **Fork notice:** this is a personal fork of
-> [mellena1/opencode-auto-mode](https://github.com/mellena1/opencode-auto-mode).
+> **Fork notice:** originally forked from
+> [mellena1/opencode-auto-mode](https://github.com/mellena1/opencode-auto-mode)
+> and developed separately since.
 > It adds an approval panel above the prompt, "allow always" memory, an "allow
 > everything this session" option, held prompts (no duplicate built-in
 > dialog), desktop notifications and a decision-model backend. It is not
@@ -22,7 +23,7 @@ auto-**denies**, or **falls back to the user** when uncertain.
      "$schema": "https://opencode.ai/config.json",
      "plugins": [
        {
-         "package": "@mellena1/opencode-auto-mode",
+         "package": "@widowan/opencode-auto-mode",
          "options": {
            "model": { "id": "<cheap-model-id>", "providerID": "<your-provider>" }
          }
@@ -64,7 +65,7 @@ no separate registration needed.
 
 ```jsonc
 {
-  "package": "@mellena1/opencode-auto-mode",
+  "package": "@widowan/opencode-auto-mode",
   "options": {
     "model": { "id": "<cheap-model-id>", "providerID": "<your-provider>" },
     "review": "all",
@@ -213,7 +214,7 @@ so the badge stays active locally:
 // ~/.config/opencode/cli.json
 {
   "plugins": [
-    { "package": "@mellena1/opencode-auto-mode", "options": {} }
+    { "package": "@widowan/opencode-auto-mode", "options": {} }
   ]
 }
 ```
