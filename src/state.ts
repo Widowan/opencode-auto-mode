@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-export type DecisionKind = "reviewing" | "allow" | "deny" | "ask";
+export type DecisionKind = "reviewing" | "allow" | "deny" | "ask" | "expired";
 
 export interface DecisionRecord {
   requestID: string;
@@ -14,6 +14,9 @@ export interface DecisionRecord {
   // use a synthetic ID and carry enough context for the TUI badge to render.
   action?: string;
   resources?: string[];
+  // "ask" records with hold: the server plugin keeps the request open and
+  // waits for the TUI panel's answer (see hold.ts); no built-in dialog exists.
+  hold?: boolean;
 }
 
 export const STATE_FILE = "/tmp/opencode-auto-mode/state.json";
@@ -33,7 +36,14 @@ export function readDecisions(): Record<string, DecisionRecord> {
 
 export function recordDecision(record: DecisionRecord): void {
   const all = readDecisions();
-  all[record.requestID] = record;
+  // Keep the action/resources of the "reviewing" record so the TUI can still
+  // show what was reviewed when the review finishes before it polls.
+  const previous = all[record.requestID];
+  all[record.requestID] = {
+    ...record,
+    action: record.action ?? previous?.action,
+    resources: record.resources ?? previous?.resources,
+  };
   const cutoff = Date.now() - MAX_AGE_MS;
   for (const [id, rec] of Object.entries(all)) {
     if (rec.at < cutoff) delete all[id];

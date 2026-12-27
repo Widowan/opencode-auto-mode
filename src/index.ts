@@ -3,8 +3,9 @@ import { createLogger } from "./logger.js";
 import { askDecisionModel, type DecisionOptions } from "./decisions.js";
 import { classify } from "./tiers.js";
 import { recordDecision } from "./state.js";
-import { addAlways, isAlwaysAllowed, rememberAsked, takeAsked } from "./approvals.js";
+import { addAlwaysWithExternal, isAlwaysAllowed, noteExternal, rememberAsked, takeAsked } from "./approvals.js";
 import { isSessionAllowed } from "./sessionAllow.js";
+import { someTuiShows, waitForAnswer } from "./hold.js";
 import { defaultPolicy, type PolicyOptions, type ReviewPolicy } from "./policy.js";
 import { extractTranscript } from "./transcript.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
@@ -22,6 +23,7 @@ const REVIEW_TIMEOUT_MS = 30_000;
 const CONTEXT_TIMEOUT_MS = 3_000;
 const MAX_REVIEW_ATTEMPTS = 3;
 const RETRY_DELAY_MS = 1_000;
+const HOLD_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_CONSECUTIVE_DENIALS = 3;
 const MAX_TOTAL_DENIALS = 20;
 
@@ -104,6 +106,7 @@ async function evaluate(
     projectDir: deps.allowInProjectEdits ? projectDir : undefined,
   });
   log.logJSON("classification", { ...classification, effect: event.effect });
+  if (event.action === "external_directory") noteExternal(event.sessionID, event.resources);
 
   if (classification.tier === "auto-deny") {
     deny(event, classification.reason, log);
@@ -228,7 +231,7 @@ async function watchPermissionEvents(
           const dir = await projectDirFor(ctx, req.sessionID, log);
           if (!dir) continue;
           const patterns = req.save?.length ? req.save : req.resources;
-          addAlways(dir, req.action, patterns);
+          addAlwaysWithExternal(dir, req.sessionID, req.action, patterns);
           log.logJSON("always remembered", { dir, action: req.action, patterns });
         }
       }
@@ -287,12 +290,12 @@ async function reviewWithLLM(
 
   if (deps.decisionModel) {
     const verdict = await attemptDecision(buildDecisionInput(req, deps.policy), deps.decisionModel, log);
-    if (!verdict) return escalate(event, reviewID, "auto-mode decision model failed — please decide yourself", log);
+    if (!verdict) return escalate(ctx, event, reviewID, "auto-mode decision model failed — please decide yourself", projectDir, log);
     log.logJSON("decision model verdict", verdict);
     ({ decision, reason } = verdict);
   } else {
     const stage1 = await attemptReview(ctx, buildStage1Prompt(req, deps.policy), deps.reviewerModel, log);
-    if (!stage1) return escalate(event, reviewID, "auto-mode reviewer failed — please decide yourself", log);
+    if (!stage1) return escalate(ctx, event, reviewID, "auto-mode reviewer failed — please decide yourself", projectDir, log);
 
     const triage = parseStage1(stage1.text);
     log.logJSON("stage1 triage", { triage, text: stage1.text.slice(0, 80) });
@@ -305,7 +308,7 @@ async function reviewWithLLM(
     }
 
     const result = await attemptReview(ctx, buildStage2Prompt(req, deps.policy), deps.reviewerModel, log);
-    if (!result) return escalate(event, reviewID, "auto-mode reviewer failed — please decide yourself", log);
+    if (!result) return escalate(ctx, event, reviewID, "auto-mode reviewer failed — please decide yourself", projectDir, log);
 
     log.logJSON("reviewer response", result);
 
@@ -313,7 +316,9 @@ async function reviewWithLLM(
   }
   log.log(`decision: ${decision} — ${reason}`);
 
-  recordDecision({ requestID: reviewID, sessionID: event.sessionID, decision, reason, at: Date.now() });
+  if (decision !== "ask") {
+    recordDecision({ requestID: reviewID, sessionID: event.sessionID, decision, reason, at: Date.now() });
+  }
 
   if (decision === "allow") {
     event.effect = "allow";
@@ -334,9 +339,7 @@ async function reviewWithLLM(
     return;
   }
 
-  noteApproval(event.sessionID);
-  event.effect = "ask";
-  event.message = reason;
+  return escalate(ctx, event, reviewID, reason, projectDir, log);
 }
 
 function deny(event: Evaluation, reason: string, log: ReturnType<typeof createLogger>): void {
@@ -377,17 +380,49 @@ function noteApproval(sessionID: string): void {
   }
 }
 
-function escalate(
+// Ask the user. When a TUI shows the session, keep the request open and let the
+// TUI panel answer, so the built-in dialog never appears. Otherwise (no TUI,
+// timeout) fall back to a plain `ask`.
+async function escalate(
+  ctx: PluginContext,
   event: Evaluation,
   reviewID: string,
-  failReason: string,
+  reason: string,
+  projectDir: string | undefined,
   log: ReturnType<typeof createLogger>,
-): void {
-  log.log(`escalating to user: ${failReason}`);
-  recordDecision({ requestID: reviewID, sessionID: event.sessionID, decision: "ask", reason: failReason, at: Date.now() });
+): Promise<void> {
+  log.log(`escalating to user: ${reason}`);
   noteApproval(event.sessionID);
-  event.effect = "ask";
-  event.message = failReason;
+
+  const base = { requestID: reviewID, sessionID: event.sessionID, reason, at: Date.now() };
+  const holdable = await someTuiShows(event.sessionID, (id) => parentIDFor(ctx, id, log));
+  if (!holdable) {
+    recordDecision({ ...base, decision: "ask" });
+    event.effect = "ask";
+    event.message = reason;
+    return;
+  }
+
+  recordDecision({ ...base, decision: "ask", hold: true, action: event.action, resources: [...event.resources] });
+  const answer = await waitForAnswer(reviewID, HOLD_TIMEOUT_MS);
+  log.log(`user answer: ${answer ?? "none (timed out)"}`);
+
+  if (answer === undefined) {
+    recordDecision({ ...base, at: Date.now(), decision: "expired" });
+    event.effect = "ask";
+    event.message = reason;
+    return;
+  }
+  if (answer === "reject") {
+    recordDecision({ ...base, at: Date.now(), decision: "deny", reason: "rejected by you" });
+    event.effect = "deny";
+    event.message = "rejected by the user";
+    return;
+  }
+  if (answer === "always" && projectDir) addAlwaysWithExternal(projectDir, event.sessionID, event.action, event.resources);
+  recordDecision({ ...base, at: Date.now(), decision: "allow", reason: "approved by you" });
+  event.effect = "allow";
+  event.message = "approved by the user";
 }
 
 async function attemptDecision(

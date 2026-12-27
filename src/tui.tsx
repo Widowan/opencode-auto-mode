@@ -1,16 +1,21 @@
 /** @jsxImportSource @opentui/solid */
+import { execFile } from "node:child_process";
 import { createMemo, createSignal, Show, type JSX } from "solid-js";
 import { Plugin } from "@opencode/plugin/tui";
 import type { Context } from "@opencode/plugin/tui/context";
 import type { ResolvedTheme } from "@opencode/theme/tui";
 import { readDecisions } from "./state.js";
+import { removeHeartbeat, writeAnswer, writeHeartbeat } from "./hold.js";
 import { allowSession } from "./sessionAllow.js";
 import { ApprovalPanel, type Choice } from "./panel.js";
 import { createLogger } from "./logger.js";
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_RESOURCE = 48;
-const POLL_MS = 1_000;
+const POLL_MS = 400;
+// Reviews with the decision model finish in well under a second; keep the
+// "reviewing" badge up this long so it is actually noticeable.
+const MIN_SHOW_MS = 1_500;
 const STALE_MS = 90_000;
 const DEFAULT_NOTIFY_AFTER_SECONDS = 15;
 
@@ -25,6 +30,7 @@ type Pending = {
   escalated: boolean;
   resources: string[];
   message?: string;
+  hold?: boolean;
 };
 
 function str(value: unknown, fallback: string): string {
@@ -120,6 +126,8 @@ export default Plugin.define({
     const scrollUpKey = str(keybinds.scrollUp, "ctrl+alt+up");
     const scrollDownKey = str(keybinds.scrollDown, "ctrl+alt+down");
     const notifyAfter = notifyDelay(options.notifyAfterSeconds);
+    const notifyDesktop = options.notifyDesktop !== false;
+    const notifyAttention = options.notifyAttention !== false;
     const log = createLogger("tui.log");
 
     // Set below, once the dialog helpers exist; called for real (replyable)
@@ -132,6 +140,8 @@ export default Plugin.define({
     // behavior across betas.
     const [pending, setPending] = createSignal<Pending[]>([]);
     const firstSeen = new Map<string, number>();
+    // Request ID -> when the poll first showed it (so a finished review is not shown twice).
+    const shown = new Map<string, number>();
 
     const addPending = (data: {
       id: string;
@@ -221,19 +231,22 @@ export default Plugin.define({
     // - entries that outlived every record and the review window are pruned
     const poll = setInterval(() => {
       snapshotView();
+      writeHeartbeat([...visibleIDs()]);
       const decisions = readDecisions();
       const now = Date.now();
       let next = pending();
       let dirty = false;
+      const newlyEscalated: Pending[] = [];
 
       for (const [reviewID, rec] of Object.entries(decisions)) {
-        if (rec.decision !== "reviewing") continue;
-        if (next.some((p) => p.requestID === reviewID)) continue;
+        const held = rec.decision === "ask" && rec.hold === true;
+        const recentlyDone = (rec.decision === "allow" || rec.decision === "deny") && now - rec.at < MIN_SHOW_MS;
+        if (rec.decision !== "reviewing" && !held && !recentlyDone) continue;
+        if (shown.has(reviewID)) continue;
         if (now - rec.at >= STALE_MS) continue;
+        shown.set(reviewID, now);
         firstSeen.set(reviewID, rec.at);
-        next = [
-          ...next,
-          {
+        const entry: Pending = {
             requestID: reviewID,
             sessionID: rec.sessionID,
             action: rec.action ?? "",
@@ -242,23 +255,32 @@ export default Plugin.define({
               MAX_RESOURCE,
             ),
             at: rec.at,
-            escalated: false,
+            escalated: held,
+            hold: held || undefined,
             resources: [...(rec.resources ?? [])],
-          },
-        ];
+        };
+        next = [...next, entry];
+        if (held) newlyEscalated.push(entry);
         dirty = true;
       }
 
       const reconciled: Pending[] = [];
       for (const p of next) {
         const record = decisions[p.requestID];
-        if (record?.decision === "allow" || record?.decision === "deny") {
+        if (record?.decision === "allow" || record?.decision === "deny" || record?.decision === "expired") {
+          if (now - (shown.get(p.requestID) ?? 0) < MIN_SHOW_MS) {
+            reconciled.push(p);
+            continue;
+          }
           firstSeen.delete(p.requestID);
+          shown.delete(p.requestID);
           dirty = true;
           continue;
         }
-        if (record?.decision === "ask" && !p.escalated) {
-          reconciled.push({ ...p, escalated: true });
+        if (record?.decision === "ask" && (!p.escalated || p.hold !== record.hold)) {
+          const escalated = { ...p, escalated: true, hold: record.hold };
+          reconciled.push(escalated);
+          if (!p.escalated) newlyEscalated.push(escalated);
           dirty = true;
           continue;
         }
@@ -270,6 +292,7 @@ export default Plugin.define({
         reconciled.push(p);
       }
       if (dirty) setPending(reconciled);
+      for (const p of newlyEscalated) onEscalated(p);
     }, POLL_MS);
 
     // View scoping: decision records live in a machine-global file (and on
@@ -308,6 +331,10 @@ export default Plugin.define({
     });
 
     const replyTo = async (target: Pending, decision: "once" | "always" | "reject") => {
+      if (target.hold) {
+        writeAnswer(target.requestID, decision);
+        return;
+      }
       try {
         await ctx.client.permission.reply({
           sessionID: target.sessionID,
@@ -371,14 +398,30 @@ export default Plugin.define({
         setTimeout(() => {
           notifyTimers.delete(p.requestID);
           if (!pending().some((x) => x.requestID === p.requestID)) return;
-          ctx.attention
-            .notify({
-              title: "OpenCode needs approval",
-              message: `${p.action}: ${truncate(firstLine, 120)}`,
-              notification: { when: "blurred" },
-            })
-            .then((result) => log.logJSON("notify result", result))
-            .catch((err) => log.log(`notify failed: ${err instanceof Error ? err.message : String(err)}`));
+          const title = "OpenCode needs approval";
+          const message = `${p.action}: ${truncate(firstLine, 120)}`;
+          // OpenCode's own notification is a terminal escape sequence (shown
+          // in the TUI, plus the attention sound). It is the fallback when
+          // notify-send is disabled or fails.
+          const native = () => {
+            if (!notifyAttention) return;
+            ctx.attention
+              .notify({ title, message, notification: { when: "blurred" }, sound: { name: "permission", when: "always" } })
+              .then((result) => log.logJSON("notify result", result))
+              .catch((err) => log.log(`notify failed: ${err instanceof Error ? err.message : String(err)}`));
+          };
+          if (!notifyDesktop) {
+            native();
+            return;
+          }
+          execFile("notify-send", ["-a", "OpenCode", "-t", "10000", title, message], (error) => {
+            if (!error) {
+              log.log("notify-send ok");
+              return;
+            }
+            log.log(`notify-send failed: ${error.message}`);
+            native();
+          });
         }, notifyAfter * 1000),
       );
     };
@@ -441,6 +484,7 @@ export default Plugin.define({
       for (const unsub of unsubs) unsub();
       abort.abort();
       clearInterval(poll);
+      removeHeartbeat();
       for (const timer of notifyTimers.values()) clearTimeout(timer);
       disposeBadge();
       disposePanel();

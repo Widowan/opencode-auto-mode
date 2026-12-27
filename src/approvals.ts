@@ -49,3 +49,25 @@ export function isAlwaysAllowed(
   if (!patterns || resources.length === 0) return false;
   return resources.every((resource) => patterns.some((pattern) => wildcardMatch(pattern, resource)));
 }
+
+// A shell command touching a directory outside the project raises an
+// external_directory request just before the shell one. Remembering "always"
+// for the command should cover that directory too.
+const EXTERNAL_WINDOW_MS = 2 * 60 * 1000;
+const recentExternal = new Map<string, { at: number; resources: string[] }>();
+
+export function noteExternal(sessionID: string, resources: readonly string[]): void {
+  recentExternal.set(sessionID, { at: Date.now(), resources: [...resources] });
+}
+
+export function addAlwaysWithExternal(
+  projectKey: string,
+  sessionID: string,
+  action: string,
+  patterns: readonly string[],
+): void {
+  addAlways(projectKey, action, patterns);
+  const external = recentExternal.get(sessionID);
+  if (action === "external_directory" || !external || Date.now() - external.at > EXTERNAL_WINDOW_MS) return;
+  addAlways(projectKey, "external_directory", external.resources);
+}

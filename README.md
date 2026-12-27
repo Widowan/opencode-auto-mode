@@ -93,6 +93,8 @@ no separate registration needed.
   conservative defaults in `src/policy.ts`.
 
 - **`notifyAfterSeconds`** (TUI plugin) — send a desktop notification if an escalated prompt is still unanswered after this many seconds, only while the terminal is not focused. Default `15`; `0` notifies immediately; `false` disables it.
+- **`notifyDesktop`** (TUI plugin) — send the reminder with `notify-send` (a real desktop notification). Default `true`.
+- **`notifyAttention`** (TUI plugin) — fallback: use OpenCode's `attention.notify` (a terminal notification shown inside the TUI plus the attention sound, which needs `attention.*` in `cli.json`) when `notifyDesktop` is off or `notify-send` fails. Default `true`.
 
 For `keybinds.allow` / `keybinds.deny` (manual allow/deny commands), see
 [TUI status indicator](#tui-status-indicator).
