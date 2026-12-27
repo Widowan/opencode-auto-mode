@@ -240,10 +240,26 @@ When the reviewer escalates a request, the TUI plugin shows a panel above the pr
 - "Allow this always" is remembered by the server plugin per project directory (in memory, lost on restart) and skips review for matching requests.
 - "Allow everything this session" skips review for that session and its subagents, via `/tmp/opencode-auto-mode/session-allow.json` (the TUI and the server must share `/tmp`). Tier-2 auto-deny and configured `deny` rules still apply.
 
+## Desktop (GUI)
+
+The package also ships an OpenCode Desktop plugin (`./gui-experimental`, the `gui/` folder; experimental contract `1.22`). The same `plugins` entry loads it, and Desktop asks for confirmation on first load (and again when the GUI files change). It provides:
+
+- An approval panel above the composer with the full command in a scrollable box and four choices: Allow once, Allow this always, Allow everything this session, Deny.
+- A status pill above the composer: `auto-mode reviewing` / `auto-mode needs your approval`.
+- Keybinds (defaults `ctrl+shift+a` / `ctrl+shift+r` / `ctrl+shift+s` / `ctrl+shift+d`), set with `keybinds.allow`, `always`, `session`, `deny`. They only act while a request is waiting for the shown session.
+- A notification (`OpenCode needs approval`) when an escalated request is still pending after `notifyAfterSeconds` (default `15`, `0` immediately, `false` off). Desktop shows it only when the window is not in front.
+
+The GUI talks to the server plugin through its RPC (`auto-mode`, `src/rpc.ts`, capability `server-rpc`), not through `/tmp` files. While a Desktop window is open it sends a heartbeat, so escalated requests are held for the panel; without one the built-in dialog is used. Desktop and the server are expected to run on the same machine. `notifyDesktop` and `notifyAttention` are TUI-only and ignored by the GUI.
+
 ## Files
 
 | File | Purpose |
 |------|---------|
+| `src/rpc.ts` | Server RPC (`auto-mode`: `heartbeat`, `state`, `answer`, `allowSession`) used by the Desktop GUI |
+| `gui/plugin.toml` | Desktop GUI manifest (id, contract `1.22`, capability `server-rpc`) |
+| `gui/init.ts` | Desktop GUI plugin: polls the RPC, heartbeat, panel slot, status pill, keybind commands, notifications |
+| `gui/panel.ts` | Desktop GUI approval panel (`ui.*` nodes) |
+| `gui/state.ts` | Desktop GUI state: pending requests, visible sessions, subagent ancestry |
 | `src/index.ts` | Server plugin: registers `permission.evaluate` + `tool.execute.after` (injection screen) hooks, fetches transcript/project context, runs two-stage LLM review with denial backstop |
 | `src/tui.tsx` | TUI plugin: shows review-in-progress / needs-approval status in a top-right badge, plus manual allow/deny commands and keybindings |
 | `src/panel.tsx` | TUI approval panel above the prompt: full scrollable command and once / always / session / deny choices |

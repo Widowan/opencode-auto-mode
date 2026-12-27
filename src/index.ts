@@ -2,10 +2,11 @@ import { Plugin } from "@opencode/plugin";
 import { createLogger } from "./logger.js";
 import { askDecisionModel, type DecisionOptions } from "./decisions.js";
 import { classify } from "./tiers.js";
-import { recordDecision } from "./state.js";
+import { readDecisions, recordDecision } from "./state.js";
+import { AutoMode } from "./rpc.js";
 import { addAlwaysWithExternal, isAlwaysAllowed, noteExternal, rememberAsked, takeAsked } from "./approvals.js";
-import { isSessionAllowed } from "./sessionAllow.js";
-import { someTuiShows, waitForAnswer } from "./hold.js";
+import { allowSession, isSessionAllowed } from "./sessionAllow.js";
+import { type Answer, someTuiShows, waitForAnswer, writeAnswer, writeHeartbeat } from "./hold.js";
 import { defaultPolicy, type PolicyOptions, type ReviewPolicy } from "./policy.js";
 import { extractTranscript } from "./transcript.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
@@ -26,6 +27,7 @@ const RETRY_DELAY_MS = 1_000;
 const HOLD_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_CONSECUTIVE_DENIALS = 3;
 const MAX_TOTAL_DENIALS = 20;
+const PENDING_MAX_AGE_MS = 90_000;
 
 type ReviewerModel = { id: string; providerID: string; variant?: string };
 
@@ -75,6 +77,24 @@ export default Plugin.define({
       }
     });
 
+    const rpcRegistration = await ctx.rpc.register(AutoMode, {
+      heartbeat: async (input) => {
+        const { clientID, sessions } = input as { clientID: string; sessions: string[] };
+        writeHeartbeat(sessions, clientID);
+        return {};
+      },
+      state: async () => ({ items: await pendingItems(ctx, log) }),
+      answer: async (input) => {
+        const { requestID, answer } = input as { requestID: string; answer: Answer };
+        writeAnswer(requestID, answer);
+        return {};
+      },
+      allowSession: async (input) => {
+        allowSession((input as { sessionID: string }).sessionID);
+        return {};
+      },
+    });
+
     const abort = new AbortController();
     void watchPermissionEvents(ctx, abort.signal, log);
 
@@ -82,6 +102,7 @@ export default Plugin.define({
       abort.abort();
       void permissionRegistration.dispose();
       void toolRegistration.dispose();
+      void rpcRegistration.dispose();
       log.log("=== plugin unloaded ===");
     };
   },
@@ -195,6 +216,29 @@ async function parentIDFor(
   log: ReturnType<typeof createLogger>,
 ): Promise<string | undefined> {
   return (await sessionInfoFor(ctx, sessionID, log)).parentID;
+}
+
+async function pendingItems(ctx: PluginContext, log: ReturnType<typeof createLogger>) {
+  const now = Date.now();
+  const items = [];
+  for (const rec of Object.values(readDecisions())) {
+    const pending = rec.decision === "reviewing" || (rec.decision === "ask" && rec.hold);
+    const maxAge = rec.hold ? HOLD_TIMEOUT_MS : PENDING_MAX_AGE_MS;
+    if (!pending || now - rec.at >= maxAge || !rec.action) continue;
+    const parentID = await parentIDFor(ctx, rec.sessionID, log);
+    items.push({
+      requestID: rec.requestID,
+      sessionID: rec.sessionID,
+      ...(parentID ? { parentID } : {}),
+      decision: rec.decision as "reviewing" | "ask",
+      hold: rec.hold === true,
+      action: rec.action,
+      resources: rec.resources ?? [],
+      ...(rec.reason ? { reason: rec.reason } : {}),
+      at: rec.at,
+    });
+  }
+  return items;
 }
 
 // "Allow always" is saved by OpenCode as an allow rule, but the evaluate hook

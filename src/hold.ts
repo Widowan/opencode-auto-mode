@@ -31,15 +31,20 @@ function write(file: string, value: unknown): void {
   }
 }
 
-const heartbeatFile = () => path.join(DIR, `${HEARTBEAT_PREFIX}${process.pid}.json`);
-
-// TUI side: announce this TUI and the sessions it shows.
-export function writeHeartbeat(sessionIDs: readonly string[]): void {
-  write(heartbeatFile(), { at: Date.now(), sessions: sessionIDs });
+// GUI clients beat through the server RPC, so their files get a client ID
+// instead of the PID (and still match the "tui-" prefix).
+export function heartbeatFile(clientID?: string): string {
+  const name = clientID === undefined ? String(process.pid) : `gui-${clientID.replace(/[^\w-]/g, "_").slice(0, 64)}`;
+  return path.join(DIR, `${HEARTBEAT_PREFIX}${name}.json`);
 }
 
-export function removeHeartbeat(): void {
-  fs.rmSync(heartbeatFile(), { force: true });
+// Announce a TUI (or a GUI client) and the sessions it shows.
+export function writeHeartbeat(sessionIDs: readonly string[], clientID?: string): void {
+  write(heartbeatFile(clientID), { at: Date.now(), sessions: sessionIDs });
+}
+
+export function removeHeartbeat(clientID?: string): void {
+  fs.rmSync(heartbeatFile(clientID), { force: true });
 }
 
 export function writeAnswer(requestID: string, answer: Answer): void {

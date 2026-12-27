@@ -4,7 +4,7 @@
   "description": "OpenCode v2 plugin that mimics Claude Code auto mode: a cheap LLM auto-approves/denies permission requests, falling back to the user when uncertain.",
   "type": "module",
   "license": "MIT",
-  "files": ["src"],
+  "files": ["src", "gui"],
   "exports": {
     ".": {
       "import": "./src/index.ts",
@@ -13,7 +13,9 @@
     "./tui": {
       "import": "./src/tui.tsx",
       "types": "./src/tui.tsx"
-    }
+    },
+    "./rpc": "./src/rpc.ts",
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

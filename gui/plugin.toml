@@ -1,0 +1,7 @@
+id = "auto-mode"
+name = "Auto-mode"
+version = "0.5.2"
+contract = "1.22"
+entry = "init.ts"
+description = "Approval panel, status badge and notifications for opencode-auto-mode"
+capabilities = ["server-rpc"]
