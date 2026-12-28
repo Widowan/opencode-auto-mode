@@ -5,6 +5,7 @@ import { createState, type Choice, type Item } from "./state"
 const RPC_ID = "auto-mode"
 const POLL_SECONDS = 1
 const HEARTBEAT_SECONDS = 2
+const FAILURE_GRACE_SECONDS = 3
 const DEFAULT_NOTIFY_AFTER_SECONDS = 15
 
 function str(value: unknown, fallback: string): string {
@@ -39,6 +40,7 @@ export default plugin.defineWindow((ctx) => {
   const timers = new Map<string, TaskHandle>()
   let lastItems = ""
   let failing = false
+  let failingSince: number | undefined
   let disposed = false
 
   async function rpc(method: string, input: object = {}) {
@@ -50,9 +52,11 @@ export default plugin.defineWindow((ctx) => {
     }
     if (res.ok) {
       failing = false
+      failingSince = undefined
       return res
     }
-    if (!failing) {
+    failingSince ??= Date.now()
+    if (!failing && Date.now() - failingSince >= FAILURE_GRACE_SECONDS * 1000) {
       failing = true
       Toast.Show({
         title: "Auto-mode",
