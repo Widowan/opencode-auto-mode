@@ -21,13 +21,16 @@ describe("classify", () => {
   it("auto-denies catastrophic shell patterns", () => {
     for (const command of [
       "rm -rf /",
-      "sudo apt install",
       "mkfs.ext4 /dev/sda1",
       "shutdown now",
       "chmod 777 secret",
     ]) {
       assert.equal(classify("shell", [command]).tier, "auto-deny", command);
     }
+  });
+
+  it("sends sudo commands to review", () => {
+    assert.equal(classify("shell", ["sudo apt install"]).tier, "review");
   });
 
   it("sends chained or redirected commands to review as one action", () => {

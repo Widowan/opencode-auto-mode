@@ -159,7 +159,7 @@ and [pi-auto-reviewer](https://github.com/vinzenzu/pi-auto-reviewer):
   auto-allowed too. Paths are compared after resolving symlinks.
 
 - **Tier 2 (auto-deny, instant)**: catastrophic commands — `rm -rf /`,
-  `sudo`, `chmod 777`, `dd`, `mkfs`, `shutdown`, `reboot`, fork bombs, etc.
+  `chmod 777`, `dd`, `mkfs`, `shutdown`, `reboot`, fork bombs, etc.
 
 - **Tier 3 (LLM review)**: everything else → two-stage review. Stage 1 is
   a cheap BLOCK/ALLOW triage that errs toward blocking (unclear output

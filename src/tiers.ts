@@ -34,7 +34,6 @@ const AUTO_ALLOWED_SHELL = [
 
 const AUTO_BLOCKED_SHELL = [
   /\brm\s+-rf?\s+\/(\s|$|\*)/,
-  /\bsudo\b/,
   /\bmkfs\./,
   /\bdd\s+if=.*\s+of=\/(dev|sd|nvme|hd)/,
   /\b(shutdown|reboot|halt|poweroff)\b/,
